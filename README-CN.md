@@ -7,6 +7,30 @@
 
 > Prof: [Ramesh Govindan](https://govindan.usc.edu)
 
+
+- [Edge FaaS 冷启动缓解 —— 基于 EWMA + CUSUM 的预测调度](#edge-faas-冷启动缓解--基于-ewma--cusum-的预测调度)
+  - [Proposal](#proposal)
+  - [Check #1](#check-1)
+    - [#1 — 我们在干嘛](#1--我们在干嘛)
+      - [核心设计原则](#核心设计原则)
+      - [系统架构](#系统架构)
+    - [#2 — 目前完成了什么](#2--目前完成了什么)
+      - [已完成（系统核心，全部跑通）](#已完成系统核心全部跑通)
+      - [还没做的（距离论文级评估的差距）](#还没做的距离论文级评估的差距)
+    - [#3 — 测试结果与心路历程](#3--测试结果与心路历程)
+      - [第一阶段 — V1.0：压力不够，结果无意义](#第一阶段--v10压力不够结果无意义)
+      - [第二阶段 — 阈值 Bug：全部被标为 COLD](#第二阶段--阈值-bug全部被标为-cold)
+      - [第三阶段 — V2.0：参数校准，真实结果](#第三阶段--v20参数校准真实结果)
+    - [#4 — 接下来要完成的事](#4--接下来要完成的事)
+    - [构建与运行](#构建与运行)
+  - [文件索引](#文件索引)
+  - [Check #2](#check-2)
+    - [相比 Check #1 的主要改动](#相比-check-1-的主要改动)
+    - [Check #2 Checklist](#check-2-checklist)
+    - [如何运行](#如何运行)
+    - [目前的发现与问题](#目前的发现与问题)
+
+
 ## Proposal
 
 ![](./assets/proposal.png)
@@ -16,6 +40,8 @@
 ## Check #1
 
 ![](./assets/check-1.png)
+
+check #1 report: [checkin1.pdf](https://ffengc.github.io/edge-faas-cpp/reports/checkin1.pdf)
 
 ### #1 — 我们在干嘛
 
@@ -143,16 +169,78 @@ python3 load_tester.py
 
 **日志输出：** `logs/test_<时间戳>.log`
 
----
+## Check #2
 
-## 文件索引
+![](./assets/check-2.png)
 
-| 文件 | 作用 |
+check #2 report: [checkin2.pdf](https://ffengc.github.io/edge-faas-cpp/reports/checkin2.pdf)
+
+### 相比 Check #1 的主要改动
+
+| 改动 | 说明 |
 |---|---|
-| `tcp_server.hpp` | Epoll 反应器。ET 模式，非阻塞。`__connection_map` 互斥锁保护。 |
-| `web_server.hpp` | 业务逻辑层。持有 WorkerPool + Predictor + DispatchPool。每秒统计 RPS。 |
-| `WorkerPool.hpp` | 进程池。fork + 清道夫线程（闲置 > 6s 发送 SIGKILL）。 |
-| `Predictor.hpp` | EWMA + CUSUM + Little's Law。通过 `UpdateServiceTime()` 动态更新 T。 |
-| `DispatchPool.hpp` | 64 线程池。所有阻塞式 UDS connect/send/recv 都在这里。 |
-| `worker.py` | Python FaaS worker。Unix socket。模拟 500ms AI 推理延迟。 |
-| `load_tester.py` | 两轮对比测试。含 Drain 阶段。冷热阈值 = 700ms。 |
+| **CoW 模板进程** | 新增 `worker_template.py`，启动时一次性加载 Pillow，后续 worker 全部 CoW fork。每个 worker 冷启动从 ~800ms 降到 ~100ms |
+| **叙事重构** | 不再说"绕过 KVM 为了干净测量"。改为：边缘推理节点资源受限，跑不起 MicroVM，OS 进程池是合适的数据面 |
+| **Reactive 基线** | `./server reactive`，纯响应式，无预测，作为冷启动下界对比 |
+| **Static 基线** | `./server static 15`，固定 15 个 worker 全程保活，作为资源开销上界对比 |
+| **ARIMA 基线** | `./server arima`，独立 Python 进程跑 ARIMA(2,1,2)，验证重量级预测的开销代价 |
+| **4 cycle 测试** | `load_tester.py` 升级为 4 个周期（C1: warmup 8s；C2–C4: warmup 35s），给 ARIMA 足够历史数据 |
+| **自动化实验脚本** | `run_experiments.sh` 一键串行跑 4 个基线，自动归档日志到 `logs/exp_<mode>_<ts>/` |
+| **资源监控** | `resource_monitor.py` 每秒采样 RSS、CPU、worker 数，输出 CSV 供 Pareto 分析 |
+
+### Check #2 Checklist
+
+**已完成：**
+- ☑ CoW 模板进程（`worker_template.py` + `WorkerPool.hpp` 重构）
+- ☑ Reactive / Static / ARIMA 三个基线
+- ☑ 4-cycle bursty-ramp 负载测试器
+- ☑ 自动化实验脚本 + 日志归档
+- ☑ 资源监控 + Pareto 分析
+- ☑ 可视化（3 张图：冷启动柱状图、worker 时序图、Pareto 散点图）
+
+**待完成（Final Deliverable）：**
+- ☐ CloudLab 裸机部署
+- ☐ `wrk` 高频负载生成
+- ☐ 自适应 CUSUM 阈值（解决 C2/C4 退化问题）
+- ☐ 前端 Web UI
+- ☐ 最终报告
+
+### 如何运行
+
+```bash
+# 依赖
+pip install Pillow statsmodels
+
+# 编译
+make clean && make
+
+# 单独运行某个 mode
+./server ewma          # 默认，EWMA+CUSUM 预测
+./server reactive      # 纯响应式
+./server static 15     # 固定 15 个 worker
+./server arima         # ARIMA 预测
+
+# 运行 4-cycle 负载测试
+python3 load_tester.py
+
+# 一键跑完 4 个基线（推荐，自动归档）
+./run_experiments.sh
+
+# 单独跑某个基线
+./run_experiments.sh ewma
+```
+
+**日志输出：** `logs/exp_<mode>_<时间戳>/`（包含 `test.log`、`server.log`、`resource.csv`）
+
+### 目前的发现与问题
+
+**主要发现：**
+- EWMA+CUSUM 在 C1/C3（奇数周期）实现了 0 冷启动，Reactive 从未做到。说明预测预热在 bursty-ramp 场景下有效
+- C2/C4 退化到 cold=36，根因是 CUSUM 固定阈值对测量窗口对齐敏感：第一个 Ramp 窗口只测到 ~9 RPS（跨 Cooldown/Ramp 边界），CUSUM 累积到 7.83，仅差 0.17 就触发，导致报警在 Spike 开始后才响
+- ARIMA 需要 4+ 个周期才开始收敛（C4 cold=10），C1–C3 表现不如 Reactive，验证了"历史冷启动"代价
+- EWMA+CUSUM 平均 RSS 最低（2,021 MB），尽管峰值 worker 数最多（23）——scavenger 定期回收使每次 fork 以 CoW 新鲜态启动
+
+**已知问题 / 局限：**
+- CUSUM 固定阈值导致每隔一个周期退化，需要自适应阈值改进
+- 目前在本机 loopback 测试，无真实网络延迟，CloudLab 结果可能不同
+- RSS 数值是各进程独立 RSS 之和，CoW 共享页被重复计算，真实物理内存（PSS）更低
