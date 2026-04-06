@@ -24,6 +24,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 class Sock {
 private:
@@ -71,20 +72,12 @@ public:
         socklen_t len = sizeof(src);
         *accept_errno = 0;
         int service_sock = accept(listensock, (sockaddr*)&src, &len);
-        // 它的返回值也是一个套接字
         if (service_sock < 0) {
-            // logMessage(ERROR, "accept error, %d: %s", errno, strerror(errno));
-            // 不一定是出错了，有可能是ET模式下底层没有数据了
             *accept_errno = errno;
             return -1;
-            // 获取服务连接失败，并不需要崩掉，而是继续获取！
         }
-        // 获取连接成功
-        if (port)
-            *port = ntohs(src.sin_port);
-        if (ip)
-            *ip = inet_ntoa(src.sin_addr);
-        logMessage(NORMAL, "link success, serviceSock: %d | %s : %d", service_sock, ip->c_str(), port);
+        if (port) *port = ntohs(src.sin_port);
+        if (ip)   *ip   = inet_ntoa(src.sin_addr);
         return service_sock;
     }
     static bool Connect(int sock, const std::string& server_ip, const uint16_t& server_port) {

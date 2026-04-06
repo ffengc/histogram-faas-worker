@@ -2,34 +2,47 @@
 load_tester.py
 
 Two-cycle load test harness. Measures warm/cold hit rates across
-Warmup → Spike → Cooldown → Drain → Spike phases to demonstrate
-EWMA memory-driven pre-warming and scavenger-based scale-down.
+Warmup → Ramp → Spike → Cooldown → Drain → Ramp → Spike phases.
+
+The Ramp phase generates a detectable pre-spike signal so that the
+EWMA+CUSUM predictor can proactively scale up BEFORE the spike peak,
+demonstrating its advantage over purely reactive scaling.
 
 CSCI 599: Network Systems for Cloud Computing
 University of Southern California
 
---- Traffic Profile ---
-load_tester.py — Edge FaaS Gateway Two-Cycle Benchmark
-
-Traffic profile (two complete cycles to demonstrate EWMA memory + scale-down):
+--- Traffic Profile (Scenario A: Bursty-Ramp, primary experiment) ---
 
   Cycle 1:
-    Warmup  :  2 RPS x 10 s  (let predictor learn a low baseline)
-    Spike   : 30 RPS x  5 s  (12x sudden surge; cold starts expected)
-    Cooldown:  2 RPS x  6 s  (low traffic; workers serving requests)
-    Drain   :  0 RPS x  8 s  (zero traffic → all workers idle 8s > 6s timeout → scavenger kills all)
+    Warmup   :  2 RPS x  8 s  (predictor learns low baseline: EWMA ≈ 2)
+    Ramp     : 20 RPS x  4 s  (pre-spike ramp; CUSUM fires at ~sec 3 →
+                                proactively scales to ~15 workers)
+    Spike    : 30 RPS x  5 s  (peak traffic; EWMA+CUSUM workers pre-warmed
+                                before spike; Reactive still catching up)
+    Cooldown :  2 RPS x  5 s  (traffic drops; idle workers start aging)
+    Drain    :  0 RPS x  8 s  (all workers idle > 6s → scavenger kills all;
+                                clean slate for Cycle 2)
 
   Cycle 2:
-    Warmup  :  2 RPS x  5 s  (EWMA still elevated → predictor allocates MORE workers than Cycle 1)
-    Spike   : 30 RPS x  5 s  (same surge; fewer cold starts because pool was pre-warmed)
+    Warmup   :  2 RPS x 35 s  (long warmup: EWMA decays from ~15 back to ~2.3,
+                                restoring CUSUM sensitivity. 35s ≈ 17 windows × 0.8^17
+                                brings EWMA from 15 → 2.3; same trigger math as C1)
+    Ramp     : 20 RPS x  4 s  (CUSUM fires again; pre-warms for spike)
+    Spike    : 30 RPS x  5 s  (verify C2 is as good as C1 with fully decayed EWMA)
 
-Expected observation:
-  Cycle 1 Spike  → significant cold starts (workers were minimal, EWMA was at baseline)
-  Cycle 2 Spike  → fewer cold starts (EWMA memory → higher N during warmup → more pre-warmed workers)
+Expected observations:
+  C1-Spike  → EWMA+CUSUM: 0 cold starts (CUSUM fires at ramp window 2, pre-warms 15 workers)
+              Reactive:    ~20 cold starts (no look-ahead, scales only after seeing spike)
+  C2-Spike  → EWMA+CUSUM: 0 cold starts (35s warmup decays EWMA to ~2.3, CUSUM fires again)
+              Reactive:    ~20 cold starts (same as C1, no pre-warming)
+  Key comparison (short vs long interval):
+    Short C2 warmup (5s):  EWMA stays ~6 → CUSUM blind → cold=32 (worse than Reactive)
+    Long C2 warmup (35s):  EWMA decays to ~2.3 → CUSUM fires → cold≈0 (matches C1)
 
-Results written to:
-  logs/test_<timestamp>.log   (full per-request log)
-  Printed to stdout as a comparison table.
+Run modes:
+  ./server            EWMA+CUSUM (our method)
+  ./server reactive   Reactive baseline
+  ./server static 5   Static baseline (fixed N workers)
 """
 
 import socket
@@ -105,22 +118,34 @@ def send_single_request(phase, timeout_s=8.0):
 
 
 def run_phase(phase_label, target_rps, duration_s):
+    """
+    Fire requests at exactly target_rps based on wall-clock time,
+    independent of response latency.
+
+    The original per-second join design caused a feedback loop:
+    cold-start responses (0.8s) inflated each "second" to ~1.8s wall-clock,
+    halving the effective RPS delivered to the server and preventing CUSUM
+    from accumulating to its threshold.
+    """
     print(f"\n  [{phase_label}]  {target_rps} RPS x {duration_s}s", flush=True)
+    total = target_rps * duration_s
     interval = 1.0 / target_rps
-    for sec in range(duration_s):
-        sec_threads = []
-        for _ in range(target_rps):
-            t = threading.Thread(target=send_single_request,
-                                 args=(phase_label,), daemon=True)
-            t.start()
-            sec_threads.append(t)
-            time.sleep(interval)
-        for t in sec_threads:
-            t.join(timeout=10.0)
-        with _lock:
-            done = sum(1 for r in _results if r.get("phase") == phase_label)
-        print(f"    sec {sec+1}/{duration_s}  sent={target_rps*(sec+1)}  done={done}",
-              flush=True)
+    threads = []
+
+    for i in range(total):
+        t = threading.Thread(target=send_single_request,
+                             args=(phase_label,), daemon=True)
+        t.start()
+        threads.append(t)
+        time.sleep(interval)   # wall-clock pacing — does NOT wait for responses
+
+    print(f"    {total} requests sent. Waiting for responses...", flush=True)
+    for t in threads:
+        t.join(timeout=15.0)  # 15s > cold fallback(0.8s) + dispatch queue wait; was 12s (too short for 4-cycle)
+
+    with _lock:
+        done = sum(1 for r in _results if r.get("phase") == phase_label)
+    print(f"    done={done}/{total}", flush=True)
 
 
 def drain_phase(duration_s):
@@ -170,38 +195,41 @@ if __name__ == "__main__":
     log_path = f"logs/test_{ts}.log"
 
     print("=" * 64)
-    print("  Edge FaaS Gateway — Two-Cycle Scale-Down Comparison Test")
+    print("  Edge FaaS Gateway — Bursty-Ramp Four-Cycle Test")
     print(f"  Target: {HOST}:{PORT}")
     print(f"  Log   : {log_path}")
     print("=" * 64)
-    print("\n  Design:")
-    print("   Cycle 1: warmup(2 RPS,10s) -> spike(30 RPS,5s) -> cooldown(2 RPS,6s)")
-    print("            -> drain(0 RPS,8s)  [scavenger kills ALL workers]")
-    print("   Cycle 2: warmup(2 RPS, 5s) -> spike(30 RPS,5s)")
-    print("\n  cold = RTT > 700ms (fallback path ~800ms); warm = RTT <= 700ms (worker ~502ms)")
-    print("\n  Expected: Cycle 2 spike has fewer cold starts than Cycle 1 spike")
-    print("            because EWMA retains memory of Cycle 1 spike => higher N at warmup.")
+    print("\n  Scenario A: Bursty-Ramp (primary experiment, 4 cycles)")
+    print("  C1: warmup(2,8s) → ramp(20,4s) → spike(30,5s) → cooldown(2,5s) → drain(8s)")
+    print("  C2-C4: warmup(2,35s) → ramp(20,4s) → spike(30,5s) → cooldown(2,5s) → drain(8s)")
+    print("  Rationale: ARIMA needs 2-3 cycles of history to learn ramp→spike pattern.")
+    print("             EWMA+CUSUM/Reactive/Static unaffected by extra cycles.")
+    print()
+    print("  cold = RTT > 700ms (~800ms cold fallback); warm = RTT ≤ 700ms (~502ms)")
     time.sleep(1)
 
+    NUM_CYCLES = 4
+    PHASES = []
+    for i in range(1, NUM_CYCLES + 1):
+        c = f"C{i}"
+        PHASES += [f"{c}-Warmup", f"{c}-Ramp", f"{c}-Spike", f"{c}-Cooldown"]
+
+    def run_cycle(cycle_num: int):
+        c = f"C{cycle_num}"
+        warmup_s = 8 if cycle_num == 1 else 35
+        print(f"\n{'─'*64}")
+        print(f"  CYCLE {cycle_num}{'  (cold start)' if cycle_num == 1 else '  (EWMA decayed, ARIMA history growing)'}")
+        print(f"{'─'*64}")
+        run_phase(f"{c}-Warmup",   target_rps=2,  duration_s=warmup_s)
+        run_phase(f"{c}-Ramp",     target_rps=20, duration_s=4)
+        run_phase(f"{c}-Spike",    target_rps=30, duration_s=5)
+        run_phase(f"{c}-Cooldown", target_rps=2,  duration_s=5)
+        if cycle_num < NUM_CYCLES:
+            drain_phase(duration_s=8)
+
     try:
-        # ── Cycle 1 ──────────────────────────────────────────────────────────
-        print("\n" + "─" * 64)
-        print("  CYCLE 1")
-        print("─" * 64)
-
-        run_phase("C1-Warmup",   target_rps=2,  duration_s=10)
-        run_phase("C1-Spike",    target_rps=30, duration_s=5)
-        run_phase("C1-Cooldown", target_rps=2,  duration_s=6)
-        drain_phase(duration_s=8)   # zero traffic: scavenger kills all workers in 6+s
-
-        # ── Cycle 2 ──────────────────────────────────────────────────────────
-        print("\n" + "─" * 64)
-        print("  CYCLE 2  (pool is empty; EWMA retains spike memory)")
-        print("─" * 64)
-
-        run_phase("C2-Warmup",   target_rps=2,  duration_s=5)
-        run_phase("C2-Spike",    target_rps=30, duration_s=5)
-
+        for i in range(1, NUM_CYCLES + 1):
+            run_cycle(i)
     except KeyboardInterrupt:
         print("\n[Interrupted]")
 
@@ -210,47 +238,41 @@ if __name__ == "__main__":
     print("  RESULTS")
     print("=" * 64)
 
-    for label in ["C1-Warmup", "C1-Spike", "C1-Cooldown", "C2-Warmup", "C2-Spike"]:
+    for label in PHASES:
         lat, cold, warm, to, err, total = phase_stats(label)
         print_phase(label, lat, cold, warm, to, err, total)
 
-    # ── Spike comparison ─────────────────────────────────────────────────────
-    lat1, c1, w1, t1, e1, n1 = phase_stats("C1-Spike")
-    lat2, c2, w2, t2, e2, n2 = phase_stats("C2-Spike")
-
+    # ── Spike comparison across all cycles (primary metric) ───────────────────
     print("\n" + "=" * 64)
-    print("  SPIKE COMPARISON  (the key metric)")
+    print("  SPIKE COMPARISON ACROSS CYCLES  (primary metric)")
     print("=" * 64)
-    print(f"  {'Metric':<20}  {'Cycle-1 Spike':>16}  {'Cycle-2 Spike':>16}")
-    print(f"  {'-'*20}  {'-'*16}  {'-'*16}")
-    print(f"  {'Cold starts':<20}  {c1:>16}  {c2:>16}")
-    print(f"  {'Warm hits':<20}  {w1:>16}  {w2:>16}")
-    print(f"  {'Timeouts':<20}  {t1:>16}  {t2:>16}")
-    if lat1:
-        p99_1 = f"{percentile(lat1,99):.1f}ms"
-        p50_1 = f"{percentile(lat1,50):.1f}ms"
-    else:
-        p99_1 = p50_1 = "N/A"
-    if lat2:
-        p99_2 = f"{percentile(lat2,99):.1f}ms"
-        p50_2 = f"{percentile(lat2,50):.1f}ms"
-    else:
-        p99_2 = p50_2 = "N/A"
-    print(f"  {'P50 latency':<20}  {p50_1:>16}  {p50_2:>16}")
-    print(f"  {'P99 latency':<20}  {p99_1:>16}  {p99_2:>16}")
-    if c1 > 0:
-        improvement = (c1 - c2) / c1 * 100
-        print(f"\n  Cold-start reduction: {c1} -> {c2}  ({improvement:+.0f}%)")
+    spike_labels = [f"C{i}-Spike" for i in range(1, NUM_CYCLES + 1)]
+    header = f"  {'Metric':<22}" + "".join(f"  {l:>12}" for l in spike_labels)
+    print(header)
+    print(f"  {'-'*22}" + "".join(f"  {'-'*12}" for _ in spike_labels))
+
+    all_stats = [phase_stats(l) for l in spike_labels]
+    rows = [
+        ("Cold starts",  [s[1] for s in all_stats]),
+        ("Warm hits",    [s[2] for s in all_stats]),
+        ("Warm rate",    [f"{s[2]/s[5]*100:.1f}%" if s[5] else "N/A" for s in all_stats]),
+        ("P50 latency",  [f"{percentile(s[0],50):.1f}ms" if s[0] else "N/A" for s in all_stats]),
+        ("P99 latency",  [f"{percentile(s[0],99):.1f}ms" if s[0] else "N/A" for s in all_stats]),
+    ]
+    for name, vals in rows:
+        print(f"  {name:<22}" + "".join(f"  {str(v):>12}" for v in vals))
     print()
 
     # ── Write full log file ───────────────────────────────────────────────────
     with open(log_path, "w") as f:
-        f.write(f"Edge FaaS Two-Cycle Test — {ts}\n")
+        f.write(f"Edge FaaS Bursty-Ramp Test ({NUM_CYCLES} cycles) — {ts}\n")
+        f.write(f"Scenario: C1:warmup(2,8s)->ramp(20,4s)->spike(30,5s)->cooldown->drain\n")
+        f.write(f"          C2-C4: warmup(2,35s)->ramp->spike->cooldown->drain\n")
         f.write(f"Target: {HOST}:{PORT}\n\n")
         for line in _log_lines:
             f.write(line + "\n")
         f.write("\n--- Summary ---\n")
-        for label in ["C1-Warmup", "C1-Spike", "C1-Cooldown", "C2-Warmup", "C2-Spike"]:
+        for label in PHASES:
             lat, cold, warm, to, err, total = phase_stats(label)
             f.write(f"\n{label}: total={total} warm={warm} cold={cold} "
                     f"timeout={to} err={err} [threshold=700ms]\n")

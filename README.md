@@ -139,14 +139,80 @@ python3 load_tester.py
 
 ---
 
-## File Index
+## Check #2
 
-| File | Role |
+![](./assets/check-2.png)
+
+check #2 report: [checkin2.pdf](https://ffengc.github.io/edge-faas-cpp/reports/checkin2.pdf)
+
+### What Changed Since Check #1
+
+| Change | Description |
 |---|---|
-| `tcp_server.hpp` | Epoll reactor. ET mode, non-blocking. `__connection_map` mutex-protected. |
-| `web_server.hpp` | Business logic. Owns WorkerPool + Predictor + DispatchPool. Counts RPS/s. |
-| `WorkerPool.hpp` | Process pool. Fork + scavenger thread (SIGKILL idle > 6s). |
-| `Predictor.hpp` | EWMA + CUSUM + Little's Law. Dynamic T via `UpdateServiceTime()`. |
-| `DispatchPool.hpp` | 64-thread pool. All blocking UDS connect/send/recv lives here. |
-| `worker.py` | Python FaaS worker. Unix socket. Simulates 500ms AI inference. |
-| `load_tester.py` | Two-cycle benchmark. Drain phase. Cold threshold = 700ms. |
+| **CoW Template Process** | Added `worker_template.py`: loads Pillow once at startup; all subsequent workers are CoW-forked from it. Per-worker cold start drops from ~800 ms to ~100 ms |
+| **Narrative Reframe** | Dropped the circular "bypass KVM for clean measurement" argument. New framing: edge inference nodes cannot afford MicroVM overhead — OS process isolation is the appropriate data plane |
+| **Reactive Baseline** | `./server reactive` — pure scale-on-demand, no prediction; establishes cold-start lower bound |
+| **Static Baseline** | `./server static 15` — fixed pool of 15 workers kept alive throughout; establishes resource upper bound |
+| **ARIMA Baseline** | `./server arima` — separate Python process running ARIMA(2,1,2); measures cost of heavyweight forecasting |
+| **4-Cycle Workload** | `load_tester.py` upgraded to 4 cycles (C1: 8 s warmup; C2–C4: 35 s warmup) to give ARIMA sufficient history |
+| **Experiment Automation** | `run_experiments.sh` runs all 4 baselines serially and archives logs to `logs/exp_<mode>_<ts>/` |
+| **Resource Monitor** | `resource_monitor.py` samples RSS, CPU, and worker count at 1 Hz; outputs CSV for Pareto analysis |
+
+### Check #2 Checklist
+
+**Completed:**
+- ☑ CoW template process (`worker_template.py` + refactored `WorkerPool.hpp`)
+- ☑ Reactive / Static / ARIMA baselines
+- ☑ 4-cycle bursty-ramp load tester
+- ☑ Automated experiment runner + log archiving
+- ☑ Resource monitor + Pareto analysis
+- ☑ Visualizations (3 figures: cold-start bar chart, worker time-series, Pareto scatter)
+
+**Remaining (Final Deliverable):**
+- ☐ CloudLab bare-metal deployment
+- ☐ `wrk`-based high-frequency load generation
+- ☐ Adaptive CUSUM threshold (fix C2/C4 regression)
+- ☐ Frontend Web UI
+- ☐ Final written report
+
+### How to Run
+
+```bash
+# Dependencies
+pip install Pillow statsmodels
+
+# Build
+make clean && make
+
+# Run a specific mode
+./server ewma          # default: EWMA+CUSUM prediction
+./server reactive      # reactive baseline
+./server static 15     # fixed pool of 15 workers
+./server arima         # ARIMA prediction
+
+# Run 4-cycle load test
+python3 load_tester.py
+
+# Run all 4 baselines (recommended — auto-archives logs)
+./run_experiments.sh
+
+# Run a single baseline
+./run_experiments.sh ewma
+```
+
+**Log output:** `logs/exp_<mode>_<timestamp>/` (contains `test.log`, `server.log`, `resource.csv`)
+
+### Key Findings & Known Issues
+
+**Key Findings:**
+- EWMA+CUSUM achieves zero cold starts in C1/C3 (odd cycles) — Reactive never does. Predictive pre-warming works for bursty-ramp traffic
+- C2/C4 regress to cold=36. Root cause: the first Ramp measurement window straddles the Cooldown/Ramp boundary and captures only ~9 RPS; CUSUM accumulates to 7.83 — just 0.17 below the threshold of 8 — so the alarm fires only after the Spike has begun
+- ARIMA requires 4+ cycles to converge (C4 cold=10); it underperforms Reactive in C1–C3, confirming the "history cold-start" cost
+- EWMA+CUSUM has the lowest average RSS (2,021 MB) despite peaking at 23 workers — the scavenger recycles workers every 6 s, keeping each new fork in a clean CoW state
+
+**Known Issues / Limitations:**
+- Fixed CUSUM threshold causes every-other-cycle regression; adaptive threshold is the planned fix
+- All tests run on localhost loopback; CloudLab results with real network latency may differ
+- RSS figures are summed per-process and double-count CoW shared pages; true physical memory (PSS) is lower
+
+---

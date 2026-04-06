@@ -37,13 +37,19 @@ const char* gLevelMap[] = {
     "FATAL"
 };
 
-#define __NORMAL_LOG__ "./logs/server.log"
 #define __REQUEST_LOG__ "./logs/requests.log"
 #define __LOGBEGIN__ 1
 #define __LOGEND__ 0
 
+// Global log path — set once at startup via SetLogPath() before any logging.
+static std::string g_log_path = "./logs/server.log";
+
+void SetLogPath(const std::string& path) {
+    g_log_path = path;
+}
+
 void InitLogFile(int option) {
-    FILE* fp = fopen(__NORMAL_LOG__, "a");
+    FILE* fp = fopen(g_log_path.c_str(), "a");
     FILE* fp_r = fopen(__REQUEST_LOG__, "a");
     if (option == __LOGBEGIN__) {
         auto start_time = std::chrono::system_clock::now();
@@ -92,7 +98,7 @@ void logMessage(int level, const char* format, ...) {
 
 #endif
 
-    FILE* fp = fopen(__NORMAL_LOG__, "a");
+    FILE* fp = fopen(g_log_path.c_str(), "a");
     fprintf(stdout, "%s%s\n", stdBuffer, logBuffer);
     fflush(stdout);
     fprintf(fp, "%s%s\n", stdBuffer, logBuffer);

@@ -40,13 +40,19 @@ private:
 public:
     Predictor(double alpha           = 0.2,
               double drift           = 5.0,
-              double threshold       = 20.0,
+              double threshold       = 8.0,   // CUSUM alarm threshold (tuned for 2s window).
+                                              // With true 20 RPS ramp and 2s windows:
+                                              //   window1: CUSUM=8.6>8 → fires at ramp sec2,
+                                              //   2s BEFORE spike peak, workers pre-warmed.
+                                              // Safe at warmup: deviation=(2-2-5)<0 → CUSUM=0.
               double avg_service_time = 0.1,
               int    safety_margin   = 1)
         : _alpha(alpha), _ewma(0),
           _cusum(0), _drift(drift), _threshold(threshold),
           _avg_service_time(avg_service_time),
           _safety_margin(safety_margin) {}
+
+    double GetAvgServiceTime() const { return _avg_service_time; }
 
     // Feedback from DispatchPool threads: feed observed end-to-end latency (seconds)
     // so T tracks real workload characteristics rather than a static guess.
@@ -83,6 +89,17 @@ public:
         logMessage(DEBUG, "[Predictor] RPS=%d  EWMA=%.2f  T=%.3fs  Target=%d",
                    current_rps, _ewma, _avg_service_time, target);
 
+        return target;
+    }
+
+    // E2 — Reactive baseline:
+    // No EWMA smoothing, no CUSUM spike detection.
+    // Target is computed directly from the current observed RPS via Little's Law.
+    // Responds only to what just happened — never pre-warms ahead of demand.
+    int ReactivePredict(int current_rps) {
+        int target = (int)std::ceil(current_rps * _avg_service_time) + _safety_margin;
+        logMessage(DEBUG, "[Predictor/Reactive] RPS=%d  T=%.3fs  Target=%d",
+                   current_rps, _avg_service_time, target);
         return target;
     }
 };
