@@ -133,18 +133,20 @@ if [ $# -gt 0 ]; then
     # Single mode passed as argument
     mode="$1"
     case "$mode" in
-        ewma)       run_one "ewma"      ewma ;;
-        reactive)   run_one "reactive"  reactive ;;
-        static)     run_one "static_15" static 15 ;;
-        arima)      run_one "arima"     arima ;;
-        *)  error "Unknown mode '$mode'. Valid: ewma reactive static arima"; exit 1 ;;
+        ewma)           run_one "ewma"           ewma ;;
+        ewma_adaptive)  run_one "ewma_adaptive"  ewma_adaptive ;;
+        reactive)       run_one "reactive"       reactive ;;
+        static)         run_one "static_15"      static 15 ;;
+        arima)          run_one "arima"          arima ;;
+        *)  error "Unknown mode '$mode'. Valid: ewma ewma_adaptive reactive static arima"; exit 1 ;;
     esac
 else
-    # Run all four serially
-    run_one "ewma"      ewma
-    run_one "reactive"  reactive
-    run_one "static_15" static 15
-    run_one "arima"     arima
+    # Run all five serially
+    run_one "ewma"           ewma
+    run_one "ewma_adaptive"  ewma_adaptive
+    run_one "reactive"       reactive
+    run_one "static_15"      static 15
+    run_one "arima"          arima
 fi
 
 # ── Final summary ─────────────────────────────────────────────────────────────

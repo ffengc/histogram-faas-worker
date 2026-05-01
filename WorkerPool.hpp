@@ -102,7 +102,20 @@ public:
     }
 
     // Two-phase fork: collect IDs under lock, request workers from template outside lock.
+    // Safety cap: healthy runs peak at ~23 workers (Spike=30 RPS × predicted_lambda_bonus
+    // 1.5 × T=0.5s + margin = 23). A cap of 64 gives ~2.8x headroom for transient
+    // bursts but blocks fork bombs when T gets polluted (observed once: T drifted to
+    // 91s -> Target=443 -> OOM -> hard shutdown). The cap is a safety rail, not a
+    // functional limit; if we ever see an ERROR log for it, investigate T pollution.
+    static constexpr int kMaxWorkers = 64;
+
     void ScaleTo(int target) {
+        if (target > kMaxWorkers) {
+            logMessage(ERROR, "[WorkerPool] Target=%d exceeds safety cap %d — clamping. "
+                              "Check for T/lambda pollution in Predictor logs.",
+                       target, kMaxWorkers);
+            target = kMaxWorkers;
+        }
         std::vector<std::pair<int, std::string>> to_fork;
         {
             std::lock_guard<std::mutex> lock(_mtx);

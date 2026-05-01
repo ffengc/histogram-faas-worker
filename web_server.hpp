@@ -2,7 +2,7 @@
  * @file web_server.hpp
  * @brief Business logic layer. Owns WorkerPool, Predictor, and DispatchPool.
  *        Counts RPS per second and drives predictive pre-warming via ScaleTo().
- *        Supports four scaling modes: ewma | reactive | static | arima.
+ *        Supports five scaling modes: ewma | ewma_adaptive | reactive | static | arima.
  *
  * CSCI 599: Network Systems for Cloud Computing
  * University of Southern California
@@ -122,8 +122,11 @@ public:
                 target = _query_arima(rps, T, latency_ms);
                 logMessage(NORMAL, "[WebServer/arima] RPS=%d  IdleWorkers=%d  Target=%d  InferenceLatency=%.2fms",
                            rps, __worker_pool.IdleCount(), target, latency_ms);
+            } else if (__mode == "ewma_adaptive") {
+                // EWMA + Standardized CUSUM (baseline-invariant via EWMSD).
+                target = __predictor.AdaptivePredict(rps);
             } else {
-                // default: "ewma" — EWMA + CUSUM + Little's Law
+                // default: "ewma" — EWMA + fixed-drift CUSUM + Little's Law
                 target = __predictor.UpdateAndPredict(rps);
             }
             if (__mode != "arima") {

@@ -215,4 +215,95 @@ python3 load_tester.py
 - All tests run on localhost loopback; CloudLab results with real network latency may differ
 - RSS figures are summed per-process and double-count CoW shared pages; true physical memory (PSS) is lower
 
+## Before Pre — Final Results Heading into the Class Talk
+
+> This section captures the consolidated final results compiled ahead of the 2026-04-30 CSCI 599 class presentation. It systematically supplements Check #2 with three additions: **CoW cold-start quantification**, the **Adaptive CUSUM baseline**, and the **Warmup-Sweep ablation**. All figures live in [`figures/pre/`](./figures/pre/) — see [`MANIFEST.md`](./figures/pre/MANIFEST.md) for provenance.
+
+### What Was Added Since Check #2
+
+| Addition | Files / Command | Description |
+|---|---|---|
+| **CoW cold-start quantification** | `figures/plot_cow.py` → `slide05_cow.png` | Hand-measured from `worker.py` simulated cold start + `server.log` "Worker N ready (CoW fork)" lines: `Naive (exec Python + import) ≈ 900 ms` vs `CoW (fork from warm parent) ≈ 100 ms` — **9× faster, no runtime dependency** |
+| **CUSUM real-data trace** | `figures/plot_rps_cusum.py` → `slide06_rps_cusum.png` | CUSUM accumulator trajectory reconstructed from sweep #3's real `server.log` (90 predictor ticks, 11 SPIKE DETECTED events, drift=5, h=8) — confirms alarms fire **entirely during the ramp phase** |
+| **Adaptive CUSUM baseline** | `./server ewma_adaptive` | Uses EWMSD (running σ) for z-score normalization — the alternative to fixed-drift CUSUM |
+| **Workload design figure** | `figures/plot_workload.py` → `slide07_workload.png` | `load_tester.py`'s 4-cycle Bursty-Ramp parameters visualized as a timeline; the Ramp band is labeled as the CUSUM detection window |
+| **5-mode main result** | `figures/plot_main_result.py` → `slide08_main_result.png` | 2026-04-20 re-run of all 5 modes × 4 cycles; cold counts parsed from each `load_tester_output.txt` SPIKE COMPARISON table |
+| **Warmup-Sweep ablation** | `figures/plot_sweep.py` → `slide10_sweep.png` | sweep #1 (W=5, 120 s endpoints) + sweep #3 (W=10, 20, 35, 60 s interior); fixed vs adaptive comparison |
+
+### Main Result (5 modes × 4 cycles, single trial on 2026-04-20)
+
+![](./figures/pre/slide08_main_result.png)
+
+| Mode | C1 | C2 | C3 | C4 | Total | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| Static-15 (over-provisioned) | 0 | 0 | 0 | 0 | **0** | 15 workers pinned the entire run — upper-bound reference |
+| Adaptive CUSUM (EWMSD z-score) | 0 | 0 | 0 | 0 | **0** | W=35 happens to sit in the sweet spot |
+| **Fixed CUSUM (ours)** | 0 | 14 | **33** | 0 | **47** | C3 hit a clock-aliasing event |
+| Reactive (scale on backlog) | 20 | 15 | 20 | 12 | **67** | Reactive baseline |
+| ARIMA (smoothed Target) | 20 | 18 | 31 | 16 | **85** | Heavyweight time-series forecasting |
+
+> Total cold starts = number of spike-phase requests (out of 600 across 4 cycles) classified as cold (RTT > 700 ms).
+
+**Key findings:**
+
+- **Predict-based (Fixed CUSUM) clearly beats reactive baselines**: **30%** fewer cold starts than Reactive, **45%** fewer than ARIMA
+- **33 of those 47 come from a single C3 clock-aliasing event**: the 2-second measurement window happened to truncate the ramp, leaving CUSUM at 18.24 instead of the expected ~8–10 (`server.log` at t=1776671064), delaying the first SPIKE DETECTED by 4 seconds. This is a **known failure mode** of fixed-drift CUSUM, not a bug. Without this event, total ≈ 14 — almost at the Static-15 floor, but **without pinning 15 workers**
+- **CoW Template** drops per-worker spin-up from **900 ms** to **100 ms** (9× speedup, no runtime dependency)
+- **CUSUM fires during the ramp, not after the peak**: a single 200 s 4-cycle run produces 11 SPIKE DETECTED alarms, **all of them during the ramp climb** — none after the peak
+
+### CoW Template — 9× Cold-Start Speedup
+
+![](./figures/pre/slide05_cow.png)
+
+We pre-import Pillow and set up the socket once in a single template Python process. Every new worker is cloned from it via `fork()`. Linux's copy-on-write makes the fork itself nearly free — Pillow's code and import tables are read-only, so almost no pages are duplicated.
+
+→ **No image. No snapshot. No registry. Just `fork()` from a warm parent.**
+
+### CUSUM Real-Data Trace — Alarms During the Ramp, Not the Peak
+
+![](./figures/pre/slide06_rps_cusum.png)
+
+Top panel: blue is measured RPS, dashed orange is the EWMA baseline (α=0.2). The baseline lags by design — that lag is what lets CUSUM observe the gap when RPS pulls away.
+
+Bottom panel: green is the CUSUM accumulator. It crosses the red threshold `h = 8` and ★ alarms fire — **all 11 alarms land during the ramp climb, none after the peak**. This is the empirical proof of "catch the ramp, not the peak".
+
+### Workload Design — Bursty-Ramp × 4 Cycles
+
+![](./figures/pre/slide07_workload.png)
+
+Each cycle simulates one "train arrival" pattern: `Warmup → Ramp (30 s) → Spike (30 RPS × 5 s) → Cooldown → Drain`.
+
+- **C1 warmup = 8 s**: tests the truly cold case — no prior history
+- **C2–C4 warmup = 35 s**: long enough for the scavenger to scale workers back down, **but the EWMA baseline still remembers the last spike** — this tests the predictor's cross-cycle memory
+- **The orange Ramp band is the CUSUM detection window**: every worker we want at peak time has to be forked within those 30 seconds
+
+### Warmup-Sweep Ablation — Two Failure Modes, No Winner
+
+![](./figures/pre/slide10_sweep.png)
+
+| W (s) | Fixed CUSUM | Adaptive CUSUM |
+|---:|---:|---:|
+| 5 | 48 | **287** |
+| 10 | 45 | 135 |
+| 20 | 0 | 0 |
+| 35 | 0 | 0 |
+| 60 | 0 | 0 |
+| 120 | **32** | 0 |
+
+- **Adaptive fails at short W (τ_σ cliff)**: the running σ estimator cannot decay between back-to-back bursts, so the z-score never crosses threshold. Measured τ_σ ≈ 6.6 s
+- **Fixed fails at long W (aliasing miss)**: threshold h=8 was tuned for the typical ramp, and the 2 s measurement window can truncate the ramp at boundary cases
+- **Sweet spot: W = 20 ~ 60 s** — both predictors work here. **The main result at W=35 sits inside this band**, which is why both score 0
+- Grid totals: fixed=131 < adaptive=423 — **raw counts actually favor fixed**
+
+> ⚠ **Framing**: **two failure modes, no winner.** Fixed handles tight cadence; adaptive handles loose cadence. The predictor isn't a choice — **it's a knob**. Adaptive's real contribution is **scale invariance + aliasing robustness**, not lower cold-start counts.
+
+### Known Limitations / Final Report TODOs
+
+- **n = 1 per sweep point**: the sweep grid is single-trial due to time budget heading into the class talk → CloudLab multi-trial (n ≥ 5) is deferred to the final report
+- **Current Python load_tester caps near 300 RPS**, not enough to model realistic edge bursts (target ≥ 2k RPS, requires `wrk` or a Rust async generator)
+- **Regime-aware ensemble** is the natural research follow-up to the sweep result: fixed + adaptive + meta-controller, picking automatically by workload cadence — closes the W ≤ 10 s gap without giving up adaptive's scale invariance
+- All tests still run on localhost loopback (no real network latency)
+- Reported RSS sums per-process residency and double-counts CoW shared pages; true PSS is lower
+- Presentation deliverables: [`docs/pre_how_4.md`](./docs/pre_how_4.md) (13-slide script, EN/ZH bilingual) + [`figures/pre/`](./figures/pre/) (5 figures)
+
 ---

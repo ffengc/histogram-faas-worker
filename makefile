@@ -1,9 +1,12 @@
 CXX      = g++
 CXXFLAGS = -std=c++17 -O2 -Wall -lpthread
 
-server: main.cc
+HEADERS  = DispatchPool.hpp log.hpp poll.hpp Predictor.hpp sock.hpp \
+           tcp_server.hpp util.hpp web_server.hpp WorkerPool.hpp
+
+server: main.cc $(HEADERS)
 	mkdir -p logs
-	$(CXX) -o $@ $^ $(CXXFLAGS)
+	$(CXX) -o $@ main.cc $(CXXFLAGS)
 
 .PHONY: clean run test
 
