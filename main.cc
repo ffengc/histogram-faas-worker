@@ -16,11 +16,12 @@
 #include <cstring>
 
 static void print_usage(const char* prog) {
-    fprintf(stderr, "Usage: %s [ewma|reactive|static <N>|arima]\n", prog);
+    fprintf(stderr, "Usage: %s [ewma|ewma_adaptive|reactive|static <N>|arima]\n", prog);
     fprintf(stderr, "  ewma            EWMA + CUSUM predictive pre-warming (default)\n");
+    fprintf(stderr, "  ewma_adaptive   EWMA + Standardized CUSUM (baseline-invariant)\n");
     fprintf(stderr, "  reactive        Reactive baseline: scale to observed RPS only\n");
     fprintf(stderr, "  static <N>      Static baseline: always maintain N warm workers\n");
-    fprintf(stderr, "  arima           ARIMA-based predictor (not yet implemented)\n");
+    fprintf(stderr, "  arima           ARIMA-based predictor\n");
 }
 
 int main(int argc, char* argv[]) {
@@ -59,7 +60,7 @@ int main(int argc, char* argv[]) {
                 fprintf(stderr, "Error: static worker count must be > 0.\n");
                 return 1;
             }
-        } else if (mode != "ewma" && mode != "reactive" && mode != "arima") {
+        } else if (mode != "ewma" && mode != "ewma_adaptive" && mode != "reactive" && mode != "arima") {
             fprintf(stderr, "Error: unknown mode '%s'.\n", mode.c_str());
             print_usage(argv[0]);
             return 1;

@@ -45,6 +45,7 @@ Run modes:
   ./server static 5   Static baseline (fixed N workers)
 """
 
+import argparse
 import socket
 import time
 import threading
@@ -190,6 +191,18 @@ def print_phase(label, latencies, cold, warm, timeouts, errors, total):
 
 # ── Main ─────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Edge FaaS Bursty-Ramp load tester")
+    parser.add_argument("--warmup-c234", type=int, default=35,
+                        help="Warmup duration (seconds) for cycles C2..C4. "
+                             "Default 35s. Used by the warmup-sweep experiment "
+                             "to vary the inter-burst interval at 5, 10, 20, 35, 60, 120 s.")
+    parser.add_argument("--warmup-c1", type=int, default=8,
+                        help="Warmup duration (seconds) for C1 (fresh-start cycle). Default 8s.")
+    args = parser.parse_args()
+
+    WARMUP_C1   = args.warmup_c1
+    WARMUP_C234 = args.warmup_c234
+
     os.makedirs("logs", exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = f"logs/test_{ts}.log"
@@ -198,14 +211,15 @@ if __name__ == "__main__":
     print("  Edge FaaS Gateway — Bursty-Ramp Four-Cycle Test")
     print(f"  Target: {HOST}:{PORT}")
     print(f"  Log   : {log_path}")
+    print(f"  Warmup: C1={WARMUP_C1}s, C2-C4={WARMUP_C234}s")
     print("=" * 64)
     print("\n  Scenario A: Bursty-Ramp (primary experiment, 4 cycles)")
-    print("  C1: warmup(2,8s) → ramp(20,4s) → spike(30,5s) → cooldown(2,5s) → drain(8s)")
-    print("  C2-C4: warmup(2,35s) → ramp(20,4s) → spike(30,5s) → cooldown(2,5s) → drain(8s)")
-    print("  Rationale: ARIMA needs 2-3 cycles of history to learn ramp→spike pattern.")
+    print(f"  C1: warmup(2,{WARMUP_C1}s) -> ramp(20,4s) -> spike(30,5s) -> cooldown(2,5s) -> drain(8s)")
+    print(f"  C2-C4: warmup(2,{WARMUP_C234}s) -> ramp(20,4s) -> spike(30,5s) -> cooldown(2,5s) -> drain(8s)")
+    print("  Rationale: ARIMA needs 2-3 cycles of history to learn ramp->spike pattern.")
     print("             EWMA+CUSUM/Reactive/Static unaffected by extra cycles.")
     print()
-    print("  cold = RTT > 700ms (~800ms cold fallback); warm = RTT ≤ 700ms (~502ms)")
+    print("  cold = RTT > 700ms (~800ms cold fallback); warm = RTT <= 700ms (~502ms)")
     time.sleep(1)
 
     NUM_CYCLES = 4
@@ -216,10 +230,10 @@ if __name__ == "__main__":
 
     def run_cycle(cycle_num: int):
         c = f"C{cycle_num}"
-        warmup_s = 8 if cycle_num == 1 else 35
-        print(f"\n{'─'*64}")
-        print(f"  CYCLE {cycle_num}{'  (cold start)' if cycle_num == 1 else '  (EWMA decayed, ARIMA history growing)'}")
-        print(f"{'─'*64}")
+        warmup_s = WARMUP_C1 if cycle_num == 1 else WARMUP_C234
+        print(f"\n{'-'*64}")
+        print(f"  CYCLE {cycle_num}  (warmup={warmup_s}s)")
+        print(f"{'-'*64}")
         run_phase(f"{c}-Warmup",   target_rps=2,  duration_s=warmup_s)
         run_phase(f"{c}-Ramp",     target_rps=20, duration_s=4)
         run_phase(f"{c}-Spike",    target_rps=30, duration_s=5)
@@ -265,9 +279,9 @@ if __name__ == "__main__":
 
     # ── Write full log file ───────────────────────────────────────────────────
     with open(log_path, "w") as f:
-        f.write(f"Edge FaaS Bursty-Ramp Test ({NUM_CYCLES} cycles) — {ts}\n")
-        f.write(f"Scenario: C1:warmup(2,8s)->ramp(20,4s)->spike(30,5s)->cooldown->drain\n")
-        f.write(f"          C2-C4: warmup(2,35s)->ramp->spike->cooldown->drain\n")
+        f.write(f"Edge FaaS Bursty-Ramp Test ({NUM_CYCLES} cycles) - {ts}\n")
+        f.write(f"Scenario: C1:warmup(2,{WARMUP_C1}s)->ramp(20,4s)->spike(30,5s)->cooldown->drain\n")
+        f.write(f"          C2-C4: warmup(2,{WARMUP_C234}s)->ramp->spike->cooldown->drain\n")
         f.write(f"Target: {HOST}:{PORT}\n\n")
         for line in _log_lines:
             f.write(line + "\n")
