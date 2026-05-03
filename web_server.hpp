@@ -54,8 +54,9 @@ private:
     pid_t       __arima_pid; // only used in "arima" mode
 
 public:
-    web_server(int port = PORT, const std::string& mode = "ewma", int static_n = 5)
-        : __worker_pool("/tmp/faas_worker_", mode == "static" ? 0 : 6),
+    web_server(int port = PORT, const std::string& mode = "ewma",
+               int static_n = 5, bool use_cow_template = true)
+        : __worker_pool("/tmp/faas_worker_", mode == "static" ? 0 : 6, use_cow_template),
           // static mode: idle_timeout=0 (scavenger disabled — pool size is fixed permanently)
           // other modes: idle_timeout=6s (scavenger kills workers idle >6s for scale-down)
           __dispatch_pool(64),           // 64 threads: handles 30 RPS × 0.8s cold = 24 simultaneous
@@ -120,6 +121,12 @@ public:
                 double T = __predictor.GetAvgServiceTime();
                 double latency_ms = 0.0;
                 target = _query_arima(rps, T, latency_ms);
+                // Emit canonical [PredLatency] line so the analysis script
+                // can grep ARIMA latency the same way as EWMA / CUSUM.
+                // ARIMA us = subprocess RTT (Unix-socket round-trip + statsmodels fit).
+                long long us = (long long)(latency_ms * 1000.0);
+                logMessage(NORMAL, "[PredLatency] mode=arima us=%lld rps=%d target=%d",
+                           us, rps, target);
                 logMessage(NORMAL, "[WebServer/arima] RPS=%d  IdleWorkers=%d  Target=%d  InferenceLatency=%.2fms",
                            rps, __worker_pool.IdleCount(), target, latency_ms);
             } else if (__mode == "ewma_adaptive") {
