@@ -198,26 +198,63 @@ if __name__ == "__main__":
                              "to vary the inter-burst interval at 5, 10, 20, 35, 60, 120 s.")
     parser.add_argument("--warmup-c1", type=int, default=8,
                         help="Warmup duration (seconds) for C1 (fresh-start cycle). Default 8s.")
+    parser.add_argument("--spike-rps", type=int, default=30,
+                        help="Peak RPS during the spike phase (default 30). "
+                             "Used by the scale-invariance ablation (B5): re-run at "
+                             "100 or 300 RPS to verify adaptive CUSUM works without "
+                             "retuning drift/threshold across RPS magnitudes.")
+    parser.add_argument("--ramp-rps", type=int, default=None,
+                        help="Peak RPS during the ramp phase. Defaults to ceil(2/3 * spike-rps), "
+                             "preserving the ramp-as-pre-spike-signal proportion. Set explicitly "
+                             "if you need a different ramp:spike ratio.")
+    parser.add_argument("--no-ramp", action="store_true",
+                        help="Skip the Ramp phase entirely (step workload, C3). Cycle becomes "
+                             "Warmup -> Spike -> Cooldown -> Drain. Used to demonstrate the "
+                             "boundary case where CUSUM has no pre-spike signal to detect, "
+                             "expected to remove the predictor's advantage over Reactive.")
     args = parser.parse_args()
 
     WARMUP_C1   = args.warmup_c1
     WARMUP_C234 = args.warmup_c234
+    SPIKE_RPS   = args.spike_rps
+    # Default ramp = 2/3 of spike (current default workload: ramp=20, spike=30).
+    # Floor at 1 RPS so the ramp phase always sends at least one request.
+    RAMP_RPS    = args.ramp_rps if args.ramp_rps is not None else max(1, (2 * SPIKE_RPS) // 3)
+    NO_RAMP     = args.no_ramp
 
     os.makedirs("logs", exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_path = f"logs/test_{ts}.log"
 
+    # Workload variant tag for the banner — makes the log file
+    # immediately self-describing across B5 / C3 ablations.
+    if NO_RAMP:
+        variant = "Step (no ramp)"
+    elif SPIKE_RPS != 30:
+        variant = f"Bursty-Ramp scale={SPIKE_RPS}/{RAMP_RPS} RPS"
+    else:
+        variant = "Bursty-Ramp"
+
     print("=" * 64)
-    print("  Edge FaaS Gateway — Bursty-Ramp Four-Cycle Test")
+    print(f"  Edge FaaS Gateway — {variant} Four-Cycle Test")
     print(f"  Target: {HOST}:{PORT}")
     print(f"  Log   : {log_path}")
     print(f"  Warmup: C1={WARMUP_C1}s, C2-C4={WARMUP_C234}s")
+    print(f"  Spike : {SPIKE_RPS} RPS x 5s    Ramp: "
+          + ("(disabled)" if NO_RAMP else f"{RAMP_RPS} RPS x 4s"))
     print("=" * 64)
-    print("\n  Scenario A: Bursty-Ramp (primary experiment, 4 cycles)")
-    print(f"  C1: warmup(2,{WARMUP_C1}s) -> ramp(20,4s) -> spike(30,5s) -> cooldown(2,5s) -> drain(8s)")
-    print(f"  C2-C4: warmup(2,{WARMUP_C234}s) -> ramp(20,4s) -> spike(30,5s) -> cooldown(2,5s) -> drain(8s)")
-    print("  Rationale: ARIMA needs 2-3 cycles of history to learn ramp->spike pattern.")
-    print("             EWMA+CUSUM/Reactive/Static unaffected by extra cycles.")
+    if NO_RAMP:
+        print("\n  Scenario B: Step (no-ramp ablation, 4 cycles)")
+        print(f"  C1: warmup(2,{WARMUP_C1}s) -> spike({SPIKE_RPS},5s) -> cooldown(2,5s) -> drain(8s)")
+        print(f"  C2-C4: warmup(2,{WARMUP_C234}s) -> spike({SPIKE_RPS},5s) -> cooldown(2,5s) -> drain(8s)")
+        print("  Rationale: predictor has no ramp signal, so CUSUM cannot fire ahead of spike.")
+        print("             Tests the boundary where Reactive should match or beat CUSUM.")
+    else:
+        print("\n  Scenario A: Bursty-Ramp (4 cycles)")
+        print(f"  C1: warmup(2,{WARMUP_C1}s) -> ramp({RAMP_RPS},4s) -> spike({SPIKE_RPS},5s) -> cooldown(2,5s) -> drain(8s)")
+        print(f"  C2-C4: warmup(2,{WARMUP_C234}s) -> ramp({RAMP_RPS},4s) -> spike({SPIKE_RPS},5s) -> cooldown(2,5s) -> drain(8s)")
+        print("  Rationale: ARIMA needs 2-3 cycles of history to learn ramp->spike pattern.")
+        print("             EWMA+CUSUM/Reactive/Static unaffected by extra cycles.")
     print()
     print("  cold = RTT > 700ms (~800ms cold fallback); warm = RTT <= 700ms (~502ms)")
     time.sleep(1)
@@ -226,7 +263,10 @@ if __name__ == "__main__":
     PHASES = []
     for i in range(1, NUM_CYCLES + 1):
         c = f"C{i}"
-        PHASES += [f"{c}-Warmup", f"{c}-Ramp", f"{c}-Spike", f"{c}-Cooldown"]
+        if NO_RAMP:
+            PHASES += [f"{c}-Warmup", f"{c}-Spike", f"{c}-Cooldown"]
+        else:
+            PHASES += [f"{c}-Warmup", f"{c}-Ramp", f"{c}-Spike", f"{c}-Cooldown"]
 
     def run_cycle(cycle_num: int):
         c = f"C{cycle_num}"
@@ -234,10 +274,11 @@ if __name__ == "__main__":
         print(f"\n{'-'*64}")
         print(f"  CYCLE {cycle_num}  (warmup={warmup_s}s)")
         print(f"{'-'*64}")
-        run_phase(f"{c}-Warmup",   target_rps=2,  duration_s=warmup_s)
-        run_phase(f"{c}-Ramp",     target_rps=20, duration_s=4)
-        run_phase(f"{c}-Spike",    target_rps=30, duration_s=5)
-        run_phase(f"{c}-Cooldown", target_rps=2,  duration_s=5)
+        run_phase(f"{c}-Warmup",   target_rps=2,         duration_s=warmup_s)
+        if not NO_RAMP:
+            run_phase(f"{c}-Ramp", target_rps=RAMP_RPS,  duration_s=4)
+        run_phase(f"{c}-Spike",    target_rps=SPIKE_RPS, duration_s=5)
+        run_phase(f"{c}-Cooldown", target_rps=2,         duration_s=5)
         if cycle_num < NUM_CYCLES:
             drain_phase(duration_s=8)
 
@@ -279,9 +320,13 @@ if __name__ == "__main__":
 
     # ── Write full log file ───────────────────────────────────────────────────
     with open(log_path, "w") as f:
-        f.write(f"Edge FaaS Bursty-Ramp Test ({NUM_CYCLES} cycles) - {ts}\n")
-        f.write(f"Scenario: C1:warmup(2,{WARMUP_C1}s)->ramp(20,4s)->spike(30,5s)->cooldown->drain\n")
-        f.write(f"          C2-C4: warmup(2,{WARMUP_C234}s)->ramp->spike->cooldown->drain\n")
+        f.write(f"Edge FaaS {variant} Test ({NUM_CYCLES} cycles) - {ts}\n")
+        if NO_RAMP:
+            f.write(f"Scenario: C1:warmup(2,{WARMUP_C1}s)->spike({SPIKE_RPS},5s)->cooldown->drain\n")
+            f.write(f"          C2-C4: warmup(2,{WARMUP_C234}s)->spike({SPIKE_RPS},5s)->cooldown->drain\n")
+        else:
+            f.write(f"Scenario: C1:warmup(2,{WARMUP_C1}s)->ramp({RAMP_RPS},4s)->spike({SPIKE_RPS},5s)->cooldown->drain\n")
+            f.write(f"          C2-C4: warmup(2,{WARMUP_C234}s)->ramp->spike->cooldown->drain\n")
         f.write(f"Target: {HOST}:{PORT}\n\n")
         for line in _log_lines:
             f.write(line + "\n")

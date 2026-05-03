@@ -8,8 +8,18 @@ Usage:
     # default output: logs/resource_<timestamp>.csv
 
 Output CSV columns:
-    timestamp, rss_gateway_mb, rss_workers_mb, rss_total_mb,
+    timestamp,
+    rss_gateway_mb, rss_workers_mb, rss_total_mb,
+    pss_gateway_mb, pss_workers_mb, pss_total_mb,
     cpu_gateway_pct, worker_count
+
+RSS vs PSS:
+    RSS sums each process's resident pages independently — CoW shared pages
+    are counted N times for N processes that share them. PSS (Proportional
+    Set Size, /proc/<pid>/smaps_rollup) divides shared pages by the number
+    of sharers, so summing PSS across all processes equals true physical
+    memory usage. Use PSS for fair memory comparisons across baselines that
+    differ in worker count (e.g. Static-15 vs EWMA+CUSUM).
 
 How to match with load_tester phases:
     The CSV uses wall-clock timestamps. Cross-reference with the test_*.log
@@ -55,6 +65,29 @@ def count_workers():
     return len(glob.glob("/tmp/faas_worker_*.sock"))
 
 
+def read_pss_mb(pid):
+    """
+    Read PSS (Proportional Set Size) for a process from
+    /proc/<pid>/smaps_rollup. Returns megabytes, or 0.0 if the
+    file is unreadable (process gone, permission denied, kernel
+    too old to expose smaps_rollup).
+
+    PSS is the standard memory metric for processes that share pages
+    via CoW: each process is charged 1/N of any page shared by N
+    processes, so summing PSS across all processes equals true RAM
+    usage (no double-counting).
+    """
+    try:
+        with open(f"/proc/{pid}/smaps_rollup") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    # format: "Pss:          12345 kB"
+                    return int(line.split()[1]) / 1024.0
+    except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+        pass
+    return 0.0
+
+
 def sample(gateway_proc):
     """
     Take one sample. Returns dict of metrics or None if gateway is gone.
@@ -67,29 +100,39 @@ def sample(gateway_proc):
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return None
 
+    pss_gw = read_pss_mb(gateway_proc.pid)
+
     n_workers = count_workers()
-    # Worker RSS: sum RSS of all python3 processes whose cmdline is just
-    # "python3 worker_template.py <fd>" — these are the CoW-forked workers.
-    # The template process itself has the same cmdline, so we exclude the
-    # known template pid (gateway_proc's child with TEMPLATE_CTRL_SOCK open).
+    # Worker memory: sum across all python3 processes whose cmdline names
+    # either worker_template.py (CoW path: template + its forked children)
+    # or worker.py (--no-cow path: ablation with naive fresh-import workers).
     rss_w = 0.0
+    pss_w = 0.0
     try:
         for p in psutil.process_iter(['pid', 'name', 'cmdline']):
             try:
                 cmd = p.info['cmdline'] or []
-                if len(cmd) >= 2 and 'worker_template.py' in cmd[1]:
+                if len(cmd) < 2:
+                    continue
+                script = cmd[1]
+                if 'worker_template.py' in script or script.endswith('worker.py'):
                     rss_w += p.memory_info().rss
+                    pss_w += read_pss_mb(p.info['pid']) * (1024 * 1024)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
     except Exception:
         pass
     rss_w /= (1024 * 1024)
+    pss_w /= (1024 * 1024)
 
     return {
         "timestamp":       datetime.now().strftime("%H:%M:%S"),
         "rss_gateway_mb":  round(rss_gw, 2),
         "rss_workers_mb":  round(rss_w,  2),
         "rss_total_mb":    round(rss_gw + rss_w, 2),
+        "pss_gateway_mb":  round(pss_gw, 2),
+        "pss_workers_mb":  round(pss_w,  2),
+        "pss_total_mb":    round(pss_gw + pss_w, 2),
         "cpu_gateway_pct": round(cpu_gw, 1),
         "worker_count":    n_workers,
     }
@@ -113,8 +156,10 @@ def main():
     gateway.cpu_percent()   # initialise counter; first real reading comes after 1s sleep
     print("Sampling every 1s. Ctrl+C to stop.\n")
 
-    fieldnames = ["timestamp", "rss_gateway_mb", "rss_workers_mb",
-                  "rss_total_mb", "cpu_gateway_pct", "worker_count"]
+    fieldnames = ["timestamp",
+                  "rss_gateway_mb", "rss_workers_mb", "rss_total_mb",
+                  "pss_gateway_mb", "pss_workers_mb", "pss_total_mb",
+                  "cpu_gateway_pct", "worker_count"]
 
     stop = [False]
     def _sig(s, f): stop[0] = True
@@ -133,8 +178,9 @@ def main():
             writer.writerow(row)
             f.flush()
             print(f"  {row['timestamp']}  "
-                  f"RSS={row['rss_total_mb']:6.1f}MB "
-                  f"(gw={row['rss_gateway_mb']:.1f} + workers={row['rss_workers_mb']:.1f})  "
+                  f"RSS={row['rss_total_mb']:6.1f}MB  "
+                  f"PSS={row['pss_total_mb']:6.1f}MB "
+                  f"(gw={row['pss_gateway_mb']:.1f} + workers={row['pss_workers_mb']:.1f})  "
                   f"CPU={row['cpu_gateway_pct']:.1f}%  "
                   f"workers={row['worker_count']}")
             time.sleep(SAMPLE_INTERVAL)

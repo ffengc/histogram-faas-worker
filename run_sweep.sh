@@ -5,14 +5,27 @@
 #
 # Varies the C2-C4 warmup (inter-burst interval) across 6 points spanning
 # 5s to 120s, and runs both `ewma` (fixed CUSUM) and `ewma_adaptive`
-# (Standardized CUSUM) at each point. Produces 6 x 2 = 12 runs archived under
-#   logs/sweep_<timestamp>/warmup_<N>s_<mode>/
+# (Standardized CUSUM) at each point.
+#
+#   Single-trial:   6 W × 2 modes = 12 runs        (default)
+#   Multi-trial:    6 W × 2 modes × N trials       (use --trials N)
+#
+# Output:
+#   logs/sweep_<timestamp>/[trial<N>_]warmup_<W>s_<mode>/
+#     server.log, test.log, resource.csv, load_tester_output.txt
 #
 # Rationale: the professor's Check #2 comment was "you are designing your
 # workload to make your system work correctly." This experiment inverts that
 # design — we sweep the one parameter (inter-burst interval) that the
 # fixed-threshold CUSUM was implicitly tuned for, and show where each
 # algorithm breaks.
+#
+# Usage:
+#   ./run_sweep.sh                # default: 6 W × 2 modes × 1 trial
+#   ./run_sweep.sh --trials 5     # paper-quality: 6 × 2 × 5 = 60 runs
+#
+# Then analyze with:
+#   python3 analyze_trials.py logs/sweep_<timestamp>/
 #
 # CSCI 599: Network Systems for Cloud Computing
 # University of Southern California
@@ -27,12 +40,20 @@ success() { echo -e "${GREEN}[OK]${NC}   $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error()   { echo -e "${RED}[ERR]${NC}  $*"; }
 
+# ── Args ──────────────────────────────────────────────────────────────────────
+N_TRIALS=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --trials) N_TRIALS="$2"; shift 2 ;;
+        *)        echo "Unknown arg: $1" >&2; exit 1 ;;
+    esac
+done
+
 # ── Sweep grid ────────────────────────────────────────────────────────────────
-# Narrowed to 4 interior points after two earlier full sweeps had to be discarded
-# (Makefile dep bug + fork bomb). W=5s is a known-failure regime (kept from sweep #1
-# for the limitation plot); W=120s is an easy regime. The 10-60s range is where the
-# algorithmic differences actually appear.
-WARMUPS=(10 20 35 60)
+# Full grid for paper-quality data. 5s and 120s are the known boundary regimes
+# (adaptive τ_σ cliff at left, fixed aliasing miss at right). 10–60s is the
+# central comparison band where each algorithm is supposed to work.
+WARMUPS=(5 10 20 35 60 120)
 MODES=(ewma ewma_adaptive)
 
 # ── Build once ────────────────────────────────────────────────────────────────
@@ -45,11 +66,20 @@ SWEEP_DIR="logs/sweep_${SWEEP_TS}"
 mkdir -p "$SWEEP_DIR"
 info "Sweep root: ${SWEEP_DIR}"
 
-# run_one <warmup_s> <mode>
+# run_one <warmup_s> <mode> <trial_num>
 run_one() {
     local warmup_s="$1"
     local mode="$2"
-    local label="warmup_${warmup_s}s_${mode}"
+    local trial="$3"
+
+    # Single-trial: warmup_<W>s_<mode>/ (preserved for legacy compatibility)
+    # Multi-trial:  trial<N>_warmup_<W>s_<mode>/
+    local label
+    if [ "$N_TRIALS" -eq 1 ]; then
+        label="warmup_${warmup_s}s_${mode}"
+    else
+        label="trial${trial}_warmup_${warmup_s}s_${mode}"
+    fi
     local exp_dir="${SWEEP_DIR}/${label}"
     mkdir -p "$exp_dir"
 
@@ -123,9 +153,19 @@ run_one() {
 }
 
 # ── Main sweep ────────────────────────────────────────────────────────────────
-for w in "${WARMUPS[@]}"; do
-    for m in "${MODES[@]}"; do
-        run_one "$w" "$m"
+info "Sweep grid: ${#WARMUPS[@]} W × ${#MODES[@]} modes × ${N_TRIALS} trials = $(( ${#WARMUPS[@]} * ${#MODES[@]} * N_TRIALS )) runs"
+
+for trial in $(seq 1 "$N_TRIALS"); do
+    if [ "$N_TRIALS" -gt 1 ]; then
+        echo ""
+        echo "════════════════════════════════════════════════════════════════"
+        info "Trial ${trial} / ${N_TRIALS}"
+        echo "════════════════════════════════════════════════════════════════"
+    fi
+    for w in "${WARMUPS[@]}"; do
+        for m in "${MODES[@]}"; do
+            run_one "$w" "$m" "$trial"
+        done
     done
 done
 

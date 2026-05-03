@@ -55,7 +55,8 @@ private:
     int                               _alive_count;     // alive workers (warm + busy)
     int                               _idle_timeout_s;  // 0 = never kill
 
-    // Template process (CoW preloader)
+    // CoW template process (skipped in --no-cow ablation mode)
+    bool                              _use_cow_template;
     pid_t                             _template_pid;
 
     std::thread                       _scavenger;
@@ -63,14 +64,24 @@ private:
 
 public:
     WorkerPool(const std::string& prefix = "/tmp/faas_worker_",
-               int idle_timeout_s = 0)
+               int idle_timeout_s = 0,
+               bool use_cow_template = true)
         : _sock_path_prefix(prefix),
           _next_id(0), _alive_count(0),
           _idle_timeout_s(idle_timeout_s),
+          _use_cow_template(use_cow_template),
           _template_pid(-1),
           _stop_scavenger(false) {
 
-        _start_template_process();
+        if (_use_cow_template) {
+            _start_template_process();
+        } else {
+            // --no-cow ablation: every worker pays the full ~900 ms cost of
+            // booting Python and re-importing Pillow on each spin-up.
+            // Used to isolate CoW's contribution from the predictor's.
+            logMessage(NORMAL, "[WorkerPool] CoW template DISABLED (--no-cow). "
+                               "Workers will exec fresh Python on each spawn (~900ms each).");
+        }
 
         if (_idle_timeout_s > 0) {
             _scavenger = std::thread(&WorkerPool::_scavenge, this);
@@ -82,18 +93,25 @@ public:
         _stop_scavenger.store(true);
         if (_scavenger.joinable()) _scavenger.join();
 
-        // Kill all tracked workers (they are children of the template, not of C++,
-        // so we send SIGKILL but do NOT waitpid — the template auto-reaps via SIGCHLD=SIG_IGN).
+        // Worker reaping differs by mode:
+        //   CoW:    workers are children of the template process, which has
+        //           SIGCHLD=SIG_IGN, so it auto-reaps zombies. We send SIGKILL
+        //           but never waitpid in this loop.
+        //   no-CoW: workers are direct children of the C++ gateway. We must
+        //           waitpid (non-blocking) to prevent zombies.
         {
             std::lock_guard<std::mutex> lock(_mtx);
             for (auto& [id, pid] : _workers) {
                 kill(pid, SIGKILL);
+                if (!_use_cow_template) {
+                    waitpid(pid, nullptr, WNOHANG);
+                }
                 unlink(GetSockPath(id).c_str());
             }
         }
 
-        // Kill the template process (it IS our direct child — waitpid is correct here).
-        if (_template_pid > 0) {
+        // Kill the template process (CoW mode only — direct child of C++).
+        if (_use_cow_template && _template_pid > 0) {
             kill(_template_pid, SIGKILL);
             waitpid(_template_pid, nullptr, 0);
             unlink(TEMPLATE_CTRL_SOCK);
@@ -131,12 +149,27 @@ public:
             }
         }
 
+        // Warm-up timer differs by mode:
+        //   CoW:    ~100 ms (fork from template + socket bind)
+        //   no-CoW: ~900 ms (fork + execlp + Python boot + Pillow import)
+        // The B4 ablation hinges on this difference: without CoW the worker
+        // is not ready in time for the spike, even when the predictor fires
+        // correctly during the ramp.
+        const useconds_t warmup_us = _use_cow_template ? 100000 : 900000;
+
         for (auto& [id, sock_path] : to_fork) {
-            // Ask the template process to fork a worker via CoW.
-            // The worker inherits pre-loaded Pillow pages — no re-import needed.
-            pid_t pid = _request_worker_from_template(sock_path);
+            pid_t pid;
+            if (_use_cow_template) {
+                // Ask the template process to fork via CoW — worker inherits
+                // pre-loaded Pillow pages.
+                pid = _request_worker_from_template(sock_path);
+            } else {
+                // --no-cow: fork+execlp a fresh Python worker.
+                pid = _spawn_worker_naive(sock_path);
+            }
+
             if (pid <= 0) {
-                logMessage(ERROR, "[WorkerPool] Template fork request failed for worker %d.", id);
+                logMessage(ERROR, "[WorkerPool] Worker %d spawn failed.", id);
                 std::lock_guard<std::mutex> lock(_mtx);
                 --_alive_count;
                 continue;
@@ -147,15 +180,14 @@ public:
                 _workers[id] = pid;
             }
 
-            // CoW fork + socket setup takes ~20ms (vs 900ms for a fresh import).
-            // Use 100ms warm-up timer for safety margin.
-            std::thread([this, id]() {
-                usleep(100000);  // 100ms: fork overhead + socket bind/listen
+            const char* tag = _use_cow_template ? "CoW fork" : "naive exec";
+            std::thread([this, id, warmup_us, tag]() {
+                usleep(warmup_us);
                 std::lock_guard<std::mutex> lock(_mtx);
                 if (_workers.count(id)) {
                     _idle_queue.push({ id, Clock::now() });
-                    logMessage(NORMAL, "[WorkerPool] Worker %d ready (CoW fork). Idle=%zu Alive=%d",
-                               id, _idle_queue.size(), _alive_count);
+                    logMessage(NORMAL, "[WorkerPool] Worker %d ready (%s). Idle=%zu Alive=%d",
+                               id, tag, _idle_queue.size(), _alive_count);
                 }
             }).detach();
         }
@@ -301,9 +333,37 @@ private:
     }
 
     // ---------------------------------------------------------------------------
+    // --no-cow ablation path: fork+execlp a fresh Python worker.
+    // Each spawn pays the full Python boot + Pillow import cost (~800ms),
+    // matching pre-CoW behavior. Used for the B4 ablation experiment to
+    // isolate CoW's contribution from the predictor's.
+    // ---------------------------------------------------------------------------
+    pid_t _spawn_worker_naive(const std::string& sock_path) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            // ---- CHILD: become a fresh Python worker ----
+            // Close all fds except stdio so we don't inherit epoll/listen sockets.
+            for (int fd = 3; fd < 1024; fd++) close(fd);
+            execlp("python3", "python3", "worker.py", sock_path.c_str(), nullptr);
+            // exec failed
+            _exit(1);
+        }
+        if (pid < 0) {
+            logMessage(ERROR, "[WorkerPool/naive] fork() failed: %s", strerror(errno));
+            return -1;
+        }
+        logMessage(NORMAL, "[WorkerPool/naive] Spawned worker pid=%d -> %s", pid, sock_path.c_str());
+        return pid;
+    }
+
+    // ---------------------------------------------------------------------------
     // Scavenger thread: kill workers idle longer than _idle_timeout_s.
-    // Workers are children of the template, not C++, so we SIGKILL but do NOT
-    // waitpid (the template auto-reaps via SIGCHLD=SIG_IGN).
+    //
+    // Reaping path differs by mode:
+    //   CoW:    worker is a child of the template (SIGCHLD=SIG_IGN there),
+    //           so SIGKILL alone reaps it.
+    //   no-CoW: worker is a direct child of the C++ gateway. We must call
+    //           waitpid(WNOHANG) here to prevent zombies.
     // ---------------------------------------------------------------------------
     void _scavenge() {
         while (!_stop_scavenger.load()) {
@@ -323,8 +383,10 @@ private:
                 auto it = _workers.find(id);
                 if (it != _workers.end()) {
                     kill(it->second, SIGKILL);
-                    // No waitpid: worker is a child of the template process, not of C++.
-                    // The template has SIGCHLD=SIG_IGN, so the zombie is auto-reaped.
+                    if (!_use_cow_template) {
+                        // no-CoW: reap immediately to prevent zombies.
+                        waitpid(it->second, nullptr, WNOHANG);
+                    }
                     _workers.erase(it);
                 }
                 unlink(GetSockPath(id).c_str());
